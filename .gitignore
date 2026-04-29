@@ -22,6 +22,11 @@ __pycache__/
 backend/chroma_data/
 chroma_data/
 
+# Research Papers (large PDFs - don't commit) ← NEW!
+backend/test_data/*.pdf                        
+test_data/*.pdf                                
+*.pdf                                          
+
 # Test Files (temporary scripts)
 backend/check_*.py
 backend/test_*.py
@@ -65,3 +70,4 @@ htmlcov/
 
 # MyPy
 .mypy_cache/
+nul

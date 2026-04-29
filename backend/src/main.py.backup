@@ -1,0 +1,479 @@
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from dotenv import load_dotenv
+load_dotenv()
+import uvicorn
+import sys
+import os
+import traceback
+import uuid
+import shutil
+from pathlib import Path
+from contextlib import asynccontextmanager
+from .api import papers
+
+# Fix paths
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE_DIR)
+
+# Database
+try:
+    from db.postgresql import init_db, engine
+    from sqlalchemy import text
+except ImportError:
+    def init_db():
+        print("⚠️ postgresql.py not found")
+    engine = None
+
+# ProductionRAG
+RAG_AVAILABLE = False
+try:
+    from services.retrieval.production_rag import ProductionRAG
+    RAG_AVAILABLE = True
+    print("✅ ProductionRAG loaded")
+except ImportError:
+    print("❌ ProductionRAG not found")
+
+# AGENTS
+try:
+    from services.agents import OrchestratorAgent, DiscoveryAgent, TimelineAgent
+    print("✅ Agents loaded")
+except ImportError as e:
+    print(f"❌ Agents import failed: {e}")
+
+# IndexPipeline
+INDEX_AVAILABLE = False
+try:
+    from services.indexing.index_pipeline import IndexPipeline
+    INDEX_AVAILABLE = True
+    print("✅ IndexPipeline loaded")
+except ImportError as e:
+    print(f"❌ IndexPipeline not available: {e}")
+
+# Lifespan
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+
+# Create app
+app = FastAPI(title="Research Orchestrator", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Initialize agents
+orchestrator = OrchestratorAgent()
+discovery = DiscoveryAgent()
+timeline = TimelineAgent()
+
+# Initialize indexing pipeline
+index_pipeline = None
+if INDEX_AVAILABLE:
+    try:
+        index_pipeline = IndexPipeline()
+        print("✅ IndexPipeline ready")
+    except Exception as e:
+        print(f"⚠️ IndexPipeline init failed: {e}")
+
+# Upload directory
+UPLOAD_DIR = Path(__file__).resolve().parent.parent / "test_data"
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "postgres": "ready",
+        "rag": RAG_AVAILABLE,
+        "agents": "ready"
+    }
+
+
+class ChatRequest(BaseModel):
+    query: str
+    session_id: str = None
+
+
+def save_query(session_id: str, query: str, query_type: str, answer: str, citations: list = None):
+    """Save to PostgreSQL with session auto-creation"""
+    try:
+        if engine:
+            import uuid as uuid_module
+            
+            # Convert string to UUID if needed
+            try:
+                uuid_module.UUID(session_id)
+                real_session_id = session_id
+            except ValueError:
+                # Generate deterministic UUID from string
+                real_session_id = str(uuid_module.uuid5(uuid_module.NAMESPACE_DNS, session_id))
+                print(f"  🔄 Converted session_id to UUID: {real_session_id[:13]}...")
+            
+            with engine.connect() as conn:
+                # CREATE SESSION
+                conn.execute(text("""
+                    INSERT INTO sessions (session_id, user_id, title, created_at)
+                    VALUES (:session_id, NULL, :title, NOW())
+                    ON CONFLICT (session_id) DO NOTHING
+                """), {
+                    "session_id": real_session_id,
+                    "title": query[:50]
+                })
+                
+                # SAVE QUERY
+                conn.execute(text("""
+                    INSERT INTO queries (
+                        query_id, session_id, query_text, query_type, 
+                        answer_text, papers_used, concepts_extracted, timestamp
+                    )
+                    VALUES (
+                        :query_id, :session_id, :query, :query_type, 
+                        :answer, :papers_used, :concepts_extracted, NOW()
+                    )
+                """), {
+                    "query_id": str(uuid_module.uuid4()),
+                    "session_id": real_session_id,
+                    "query": query,
+                    "query_type": query_type,
+                    "answer": answer[:1000],
+                    "papers_used": citations or [],
+                    "concepts_extracted": []
+                })
+                conn.commit()
+                print(f"✅ Saved to PostgreSQL: session={real_session_id[:8]}...")
+    except Exception as e:
+        print(f"⚠️ PostgreSQL save failed: {e}")
+
+
+
+
+@app.post("/chat")
+async def chat(request: ChatRequest):
+    print(f"🧭 ORCHESTRATOR: {request.query}")
+    
+    try:
+        # 1. ORCHESTRATOR
+        orch_result = orchestrator.analyze(request.query)
+        
+        if not orch_result.valid:
+            return {"error": orch_result.warnings[0]}
+        
+        print(f"   → Type: {orch_result.query_type}")
+        
+        # 2. PRODUCTIONRAG
+        rag_result = {}
+        if RAG_AVAILABLE:
+            rag = ProductionRAG()
+            rag_result = rag.answer_question(request.query)
+            print("✅ RAG complete")
+        else:
+            rag_result = {"answer": "RAG unavailable"}
+        
+        # 3. DISCOVERY
+        discovery_result = {}
+        if orch_result.needs_discovery:
+            discovery_result = discovery.analyze(
+                rag_result,
+                orch_result.paper_registry,
+                orch_result.query_type
+            )
+            print("✅ Discovery complete")
+        
+        # 4. TIMELINE + PERSISTENCE
+        session_id = request.session_id or "temp"
+        
+        timeline.record_query(session_id, {
+            "query": request.query,
+            "type": orch_result.query_type,
+            "timestamp": "now",
+            "answer_summary": rag_result.get("answer", "")[:100]
+        })
+        
+        save_query(session_id, request.query, orch_result.query_type, rag_result.get("answer", ""), rag_result.get("citations", []))
+        
+        timeline_data = timeline.get_timeline(session_id)
+        
+        return {
+            "orchestrator": vars(orch_result),
+            "rag": {
+                "answer": rag_result.get("answer", ""),
+                "citations": rag_result.get("citations", [])
+            },
+            "discovery": discovery_result,
+            "timeline": timeline_data,
+            "session_id": session_id
+        }
+        
+    except Exception as e:
+        print(f"❌ ERROR: {e}")
+        print(traceback.format_exc())
+        return {"error": str(e)}
+
+
+# ============================================
+# PAPER MANAGEMENT ENDPOINTS
+# ============================================
+
+@app.post("/papers/upload")
+async def upload_paper(file: UploadFile = File(...)):
+    """Upload a PDF, index it, and store metadata"""
+    print(f"\n{'='*60}")
+    print(f"📤 UPLOAD REQUEST: {file.filename}")
+    print(f"{'='*60}")
+    
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted")
+
+    if not index_pipeline:
+        raise HTTPException(status_code=503, detail="Indexing pipeline not available")
+
+    # Save file to test_data/
+    file_path = UPLOAD_DIR / file.filename
+    try:
+        with open(file_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+        print(f"✅ Step 1: File saved to {file_path}")
+    except Exception as e:
+        print(f"❌ Step 1 FAILED: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to save file: {e}")
+
+    # Index the paper
+    try:
+        print(f"⏳ Step 2: Starting indexing...")
+        result = index_pipeline.index_paper(file_path)
+        print(f"✅ Step 2: Indexing complete")
+        print(f"   paper_id: {result.get('paper_id')}")
+        print(f"   chunks: {result.get('chunks')}")
+        print(f"   parents: {result.get('parents')}")
+        print(f"   raptor: {result.get('raptor')}")
+        print(f"   images: {result.get('images')}")
+        print(f"   tables: {result.get('tables')}")
+    except Exception as e:
+        print(f"❌ Step 2 FAILED: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=f"Indexing failed: {e}")
+
+    # Insert into PostgreSQL papers table and GET THE ID
+    paper_db_id = None
+    try:
+        if engine:
+            print(f"⏳ Step 3: Saving to PostgreSQL...")
+            metadata = result.get("metadata", {})
+            authors = metadata.get("authors", [])
+            
+            # Handle authors format
+            if isinstance(authors, str):
+                authors = [a.strip() for a in authors.split(",")]
+            
+            print(f"   title: {metadata.get('title', 'N/A')[:50]}")
+            print(f"   authors: {authors[:3] if authors else 'N/A'}")
+            print(f"   year: {metadata.get('year', 'N/A')}")
+
+            with engine.connect() as conn:
+                # Use RETURNING to get the auto-generated ID
+                db_result = conn.execute(text("""
+                    INSERT INTO papers (filename, title, authors, year, abstract, num_pages, file_path, uploaded_at, indexed, indexed_at)
+                    VALUES (:filename, :title, :authors, :year, :abstract, :num_pages, :file_path, NOW(), TRUE, NOW())
+                    RETURNING id
+                """), {
+                    "filename": file.filename,
+                    "title": metadata.get("title"),
+                    "authors": authors,
+                    "year": metadata.get("year"),
+                    "abstract": metadata.get("abstract"),
+                    "num_pages": None,
+                    "file_path": str(file_path),
+                })
+                paper_db_id = db_result.fetchone()[0]  # Get the auto-generated ID
+                conn.commit()
+                print(f"✅ Step 3: Saved to PostgreSQL with ID: {paper_db_id}")
+        else:
+            print(f"⚠️  Step 3: PostgreSQL engine not available, using fallback ID")
+            paper_db_id = 0
+            
+    except Exception as e:
+        print(f"❌ Step 3 FAILED: {e}")
+        print(traceback.format_exc())
+        # Don't fail the entire upload if PostgreSQL fails
+        paper_db_id = 0
+        print(f"⚠️  Using fallback ID: {paper_db_id}")
+
+    # Build response
+    try:
+        print(f"⏳ Step 4: Building response...")
+        response_data = {
+            "paper_id": paper_db_id,  # Integer ID from PostgreSQL
+            "filename": file.filename,
+            "chunks": result.get("chunks", 0),
+            "parents": result.get("parents", 0),
+            "raptor": result.get("raptor", 0),
+            "images": result.get("images", 0),
+            "tables": result.get("tables", 0),
+            "metadata": result.get("metadata", {})
+        }
+        print(f"✅ Step 4: Response built")
+        print(f"   Response: {response_data}")
+        print(f"{'='*60}")
+        print(f"✅ UPLOAD COMPLETE: {file.filename}")
+        print(f"{'='*60}\n")
+        return response_data
+        
+    except Exception as e:
+        print(f"❌ Step 4 FAILED: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=f"Response building failed: {e}")
+    # Insert into PostgreSQL papers table and GET THE ID
+    paper_db_id = None
+    try:
+        if engine:
+            metadata = result.get("metadata", {})
+            authors = metadata.get("authors", [])
+            if isinstance(authors, str):
+                authors = [a.strip() for a in authors.split(",")]
+
+            with engine.connect() as conn:
+                # Use RETURNING to get the auto-generated ID
+                db_result = conn.execute(text("""
+                    INSERT INTO papers (filename, title, authors, year, abstract, num_pages, file_path, uploaded_at, indexed, indexed_at)
+                    VALUES (:filename, :title, :authors, :year, :abstract, :num_pages, :file_path, NOW(), TRUE, NOW())
+                    RETURNING id
+                """), {
+                    "filename": file.filename,
+                    "title": metadata.get("title"),
+                    "authors": authors,
+                    "year": metadata.get("year"),
+                    "abstract": metadata.get("abstract"),
+                    "num_pages": None,
+                    "file_path": str(file_path),
+                })
+                paper_db_id = db_result.fetchone()[0]  # Get the auto-generated ID
+                conn.commit()
+                print(f"✅ Paper saved to PostgreSQL with ID: {paper_db_id}")
+    except Exception as e:
+        print(f"⚠️ PostgreSQL insert failed: {e}")
+        # If PostgreSQL fails, still return something
+        paper_db_id = 0
+
+    # Return with proper format for frontend
+    return {
+        "paper_id": paper_db_id,  # Integer ID from PostgreSQL
+        "filename": file.filename,
+        "chunks": result.get("chunks", 0),
+        "parents": result.get("parents", 0),
+        "raptor": result.get("raptor", 0),
+        "images": result.get("images", 0),
+        "tables": result.get("tables", 0),
+        "metadata": result.get("metadata", {})
+    }
+
+
+@app.get("/papers")
+async def list_papers():
+    """List all papers from PostgreSQL"""
+    if not engine:
+        raise HTTPException(status_code=503, detail="Database not available")
+
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT id, filename, title, authors, year, abstract, num_pages, file_path, uploaded_at, indexed, indexed_at "
+                "FROM papers ORDER BY uploaded_at DESC"
+            )).fetchall()
+
+        papers = []
+        for row in rows:
+            papers.append({
+                "id": row[0],
+                "filename": row[1],
+                "title": row[2],
+                "authors": row[3],
+                "year": row[4],
+                "abstract": row[5],
+                "num_pages": row[6],
+                "file_path": row[7],
+                "uploaded_at": str(row[8]) if row[8] else None,
+                "indexed": row[9],
+                "indexed_at": str(row[10]) if row[10] else None,
+            })
+        return papers
+    except Exception as e:
+        print(f"❌ List papers failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/papers/{paper_id}")
+async def delete_paper(paper_id: int):
+    """Delete a paper from ChromaDB and PostgreSQL"""
+    # Delete from all 5 ChromaDB collections
+    if index_pipeline:
+        paper_id_str = None
+        # Look up the filename/paper_id string from PostgreSQL
+        if engine:
+            try:
+                with engine.connect() as conn:
+                    row = conn.execute(text(
+                        "SELECT filename FROM papers WHERE id = :id"
+                    ), {"id": paper_id}).fetchone()
+                    if row:
+                        # paper_id in ChromaDB is the stem of the filename
+                        paper_id_str = Path(row[0]).stem
+            except Exception as e:
+                print(f"⚠️ Lookup failed: {e}")
+
+        if paper_id_str:
+            for coll in [
+                index_pipeline.chunks_coll,
+                index_pipeline.parents_coll,
+                index_pipeline.raptor_coll,
+                index_pipeline.images_coll,
+                index_pipeline.tables_coll,
+            ]:
+                try:
+                    coll.delete(where={"paper_id": paper_id_str})
+                except Exception as e:
+                    print(f"⚠️ ChromaDB delete from {coll.name} failed: {e}")
+            print(f"✅ Deleted '{paper_id_str}' from ChromaDB collections")
+
+    # Delete from PostgreSQL (CASCADE deletes sections)
+    if engine:
+        try:
+            with engine.connect() as conn:
+                result = conn.execute(text(
+                    "DELETE FROM papers WHERE id = :id"
+                ), {"id": paper_id})
+                conn.commit()
+                if result.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Paper not found")
+                print(f"✅ Deleted paper {paper_id} from PostgreSQL")
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+    else:
+        raise HTTPException(status_code=503, detail="Database not available")
+
+    return {"status": "deleted", "paper_id": paper_id}
+
+
+@app.get("/stats")
+async def get_stats():
+    """Get ChromaDB collection counts"""
+    if not index_pipeline:
+        raise HTTPException(status_code=503, detail="Indexing pipeline not available")
+
+    try:
+        return index_pipeline.get_stats()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8001)

@@ -1,49 +1,39 @@
 """
-RAPTOR Tree Traversal: Query hierarchical summary tree
+RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval
 """
 from typing import List
-import chromadb
 from langchain.schema import Document
+import chromadb
 
 
 def query_raptor_tree(chroma_client: chromadb.HttpClient, query: str, k: int = 3) -> List[Document]:
-    """
-    Query RAPTOR tree for high-level summaries
+    """Query RAPTOR hierarchical summaries"""
     
-    Args:
-        chroma_client: ChromaDB client
-        query: Search query
-        k: Number of summaries to return
-        
-    Returns:
-        List of summary documents
-    """
     try:
-        # Try to get RAPTOR summaries collection
-        collection = chroma_client.get_collection("raptor")
+        # Try "raptor" first (actual collection name), then "raptor_summaries"
+        raptor_coll = None
+        try:
+            raptor_coll = chroma_client.get_collection("raptor")
+        except:
+            raptor_coll = chroma_client.get_collection("raptor_summaries")
         
-        results = collection.query(
+        result = raptor_coll.query(
             query_texts=[query],
-            n_results=k
+            n_results=k,
+            include=["documents", "metadatas", "distances"]
         )
         
-        if not results['documents'] or not results['documents'][0]:
-            return []
-        
-        # Convert to Documents
         docs = []
-        for i, doc_text in enumerate(results['documents'][0]):
-            metadata = results['metadatas'][0][i] if results.get('metadatas') else {}
-            metadata['source'] = 'raptor_summary'
-            metadata['level'] = metadata.get('level', 1)
-            
-            docs.append(Document(
-                page_content=doc_text,
-                metadata=metadata
-            ))
+        if result['documents'] and result['documents'][0]:
+            for doc_text, meta in zip(result['documents'][0], result['metadatas'][0]):
+                docs.append(Document(
+                    page_content=doc_text, 
+                    metadata={**meta, 'source': 'raptor'}
+                ))
         
+        print(f"  🌲 RAPTOR retrieved {len(docs)} summaries")
         return docs
-    
+        
     except Exception as e:
-        print(f"⚠️ RAPTOR collection not found or error: {e}")
-        return []  # Return empty if RAPTOR not built yet
+        print(f"  ⚠️ RAPTOR query failed: {e}")
+        return []

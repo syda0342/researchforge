@@ -10,17 +10,29 @@ class SelfRAG:
     """Self-RAG: Grade relevance + reflect on answer quality"""
     
     def grade_documents(self, docs: List[Document], question: str) -> List[Document]:
-        """Grade each document for relevance"""
+        """Grade with comparison-aware prompt"""
         relevant_docs = []
         
         for doc in docs:
-            prompt = f"""Grade the relevance of this document to the question.
+            # Extract models from question
+            question_lower = question.lower()
+            bert_query = "bert" in question_lower
+            gpt_query = "gpt" in question_lower or "gpt-3" in question_lower
+            
+            prompt = f"""Grade STRICTLY for comparison questions.
 
-Question: {question}
+Question: "{question}"
+Models needed: {['BERT'] if bert_query else []} {['GPT-3'] if gpt_query else []}
 
-Document: {doc.page_content[:500]}
+Document: {doc.page_content[:400]}...
 
-Is this document relevant? Answer ONLY 'yes' or 'no'."""
+Rules:
+1. YES if mentions BOTH models OR explicit comparison
+2. YES if single model + comparative context ("vs previous", "improves")
+3. NO if only unrelated single-model info
+4. NO if off-topic (weather, sports)
+
+Answer ONLY: 'yes' or 'no'"""
             
             try:
                 grade = chat(
@@ -32,7 +44,6 @@ Is this document relevant? Answer ONLY 'yes' or 'no'."""
                 if "yes" in grade:
                     relevant_docs.append(doc)
             except:
-                # If grading fails, keep the document
-                relevant_docs.append(doc)
+                relevant_docs.append(doc)  # Fallback
         
-        return relevant_docs if relevant_docs else docs[:5]  # Fallback
+        return relevant_docs if relevant_docs else docs[:5]
